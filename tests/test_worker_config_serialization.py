@@ -1,3 +1,4 @@
+# Modified for evolve-harness: verify worker configuration for the additional controls.
 """
 Tests that the config sent to worker processes survives the
 _serialize_config -> _worker_init round trip (issue #516)
@@ -50,12 +51,16 @@ class TestWorkerConfigSerialization(unittest.TestCase):
         self.config.diff_based_evolution = False
         self.config.full_rewrite_probability = 0.25
         self.config.max_code_length = 1234
+        self.config.max_code_bytes = 5432
         self.config.enforce_evolve_blocks = True
         self.config.diff_pattern = CUSTOM_DIFF_PATTERN
         self.config.early_stopping_patience = 5
         self.config.convergence_threshold = 0.5
         self.config.early_stopping_metric = "accuracy"
         self.config.max_tasks_per_child = 4
+        self.config.duplicate_regenerations = 2
+        self.config.repair_malformed_replies = True
+        self.config.raise_on_iteration_failure = True
         self.config.evolution_trace = EvolutionTraceConfig(enabled=True, format="json")
 
     def tearDown(self):

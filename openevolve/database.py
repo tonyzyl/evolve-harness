@@ -1,3 +1,4 @@
+# Modified for evolve-harness: retain displaced programs and copy evaluation artifacts.
 """
 Program database for OpenEvolve
 """
@@ -485,6 +486,7 @@ class ProgramDatabase:
         if self.population_strategy is None or not any(
             (
                 self.population_strategy.replace_cell,
+                self.population_strategy.retain_displaced,
                 self.population_strategy.archive,
                 self.population_strategy.evict,
             )
@@ -705,8 +707,20 @@ class ProgramDatabase:
         self._update_best_program(program)
         self._update_island_best_program(program, island_idx)
 
-        # Remove displaced non-best programs that no longer own a cell or island.
+        # A strategy may retain island membership independently of cell ownership.
         if replaced_program_id is not None and replaced_program_id != program.id:
+            if self.population_strategy and self.population_strategy.retain_displaced:
+                displaced = self.programs[replaced_program_id]
+                snapshot = self._population_snapshot()
+                with _strategy_boundary():
+                    retain = self.population_strategy.retain_displaced(
+                        snapshot, self._program_state(displaced), island_idx
+                    )
+                    if type(retain) is not bool:
+                        raise ValueError("population_strategy.retain_displaced must return bool")
+                if retain:
+                    self.islands[island_idx].add(replaced_program_id)
+                    self._update_island_best_program(displaced, island_idx)
             self._remove_program_if_orphaned(replaced_program_id)
 
         # The just-added program is protected while enforcing the population cap.
@@ -1618,9 +1632,8 @@ class ProgramDatabase:
                     complexity=best_program.complexity,
                     diversity=best_program.diversity,
                     metadata={"island": self.current_island},
-                    artifacts_json=best_program.artifacts_json,
-                    artifact_dir=best_program.artifact_dir,
                 )
+                self._copy_artifacts(best_program, copy_program)
                 self.programs[copy_program.id] = copy_program
                 self.islands[self.current_island].add(copy_program.id)
                 logger.debug(
@@ -1664,9 +1677,8 @@ class ProgramDatabase:
                     complexity=best_program.complexity,
                     diversity=best_program.diversity,
                     metadata={"island": self.current_island},
-                    artifacts_json=best_program.artifacts_json,
-                    artifact_dir=best_program.artifact_dir,
                 )
+                self._copy_artifacts(best_program, copy_program)
                 self.programs[copy_program.id] = copy_program
                 self.islands[self.current_island].add(copy_program.id)
                 logger.debug(
@@ -2305,6 +2317,11 @@ class ProgramDatabase:
             metadata={**migrant.metadata, "island": target_island, "migrant": True},
         )
         if self.add(migrant_copy, target_island=target_island) is not None:
+            if migrant.artifacts_json or migrant.artifact_dir:
+                self._copy_artifacts(migrant, migrant_copy)
+                # add() already persisted the new program before its artifacts existed.
+                if self.config.db_path:
+                    self._save_program(migrant_copy)
             logger.info("Program %s migrated to island %d", migrant_copy.id[:8], target_island)
 
     def _validate_migration_results(self) -> None:
@@ -2779,6 +2796,25 @@ class ProgramDatabase:
             )
 
     # Artifact storage and retrieval methods
+
+    def _copy_artifacts(self, source: Program, target: Program) -> None:
+        """Give a fresh program independent copies of already-stored artifacts.
+
+        Preserve opaque JSON/binary contents without decoding or reapplying storage
+        limits. Copy failures propagate rather than silently dropping evidence.
+        """
+        artifact_dir = None
+        if source.artifact_dir:
+            artifact_dir = self._create_artifact_dir(target.id)
+            try:
+                shutil.copytree(source.artifact_dir, artifact_dir, dirs_exist_ok=True)
+                # copytree preserves directory age; this copy has its own retention clock.
+                os.utime(artifact_dir, None)
+            except Exception:
+                shutil.rmtree(artifact_dir, ignore_errors=True)
+                raise
+        target.artifacts_json = source.artifacts_json
+        target.artifact_dir = artifact_dir
 
     def store_artifacts(self, program_id: str, artifacts: Dict[str, Union[str, bytes]]) -> None:
         """

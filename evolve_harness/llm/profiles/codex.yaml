@@ -1,0 +1,17 @@
+# Optional model-only Pi subscription adapter; setup/login are separate commands.
+# No Pi/Codex agent, tools, global Pi CLI, or API-key fallback.
+llm:
+  provider: pi_codex
+  api_base: https://chatgpt.com/backend-api
+  models:
+    - name: gpt-5.5
+      weight: 1.0
+  # The subscription service controls output length and sampling. The pinned
+  # Pi catalog's model output limit is recorded with each request.
+  max_tokens: null
+  temperature: null
+  top_p: null
+  reasoning_effort: high
+  timeout: 600
+  retries: 2
+  retry_delay: 5

@@ -1,0 +1,24 @@
+# Non-ZDR route: selecting this profile is an explicit acknowledgement (openrouter.allow_non_zdr).
+# Do not use if a ZDR endpoint is required.
+llm:
+  api_base: https://openrouter.ai/api/v1
+  models:
+    - name: qwen/qwen3.8-max-0902
+      weight: 1.0
+  temperature: 1.0
+  max_tokens: 512000
+  timeout: 600
+  retries: 2
+  retry_delay: 5
+
+openrouter:
+  workspace_exclude_reasoning: false
+  allow_non_zdr: true
+  provider:
+    only: [alibaba/us-east-1]
+    allow_fallbacks: false
+    zdr: false
+  reasoning:
+    enabled: true
+    effort: xhigh
+    exclude: true

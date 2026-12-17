@@ -1,3 +1,4 @@
+# Modified for evolve-harness: add a retention decision for displaced programs.
 """Decision hooks for population management.
 
 Strategies inspect detached snapshots and return decisions. ProgramDatabase owns
@@ -53,6 +54,8 @@ class PopulationStrategy:
 
     ``admit`` may reject a candidate after the initial seed, but cannot bypass
     database novelty checks.
+    ``retain_displaced`` may keep a replaced cell owner in its island after
+    archive decisions; it does not retain ownership of the replaced cell.
     ``evict`` must return exactly the required number of eligible program IDs.
     ``select_inspirations`` returns up to the requested number of distinct
     non-parent IDs from the requested island, in prompt order.
@@ -70,3 +73,4 @@ class PopulationStrategy:
     select_inspirations: Optional[
         Callable[[PopulationSnapshot, ProgramState, int, int], Sequence[str]]
     ] = None
+    retain_displaced: Optional[Callable[[PopulationSnapshot, ProgramState, int], bool]] = None

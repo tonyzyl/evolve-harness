@@ -1,3 +1,4 @@
+# Modified for evolve-harness: keep one model for a multi-turn proposal.
 """
 Model ensemble for LLMs
 """
@@ -149,6 +150,20 @@ class LLMEnsemble:
         )
         self._record_usage(model)
         return res
+
+    def conversation(self):
+        """Bind a multi-turn proposal to one sampled model and its per-iteration request settings."""
+        index = self._sample_index()
+        model = self.models[index]
+
+        async def turn(system_message, messages, **kwargs):
+            response = await model.generate_with_context(
+                system_message, messages, **self._request_kwargs(index, kwargs)
+            )
+            self._record_usage(model)
+            return response
+
+        return turn
 
     def _record_usage(self, model: LLMInterface) -> None:
         """Keep the usage `model` reported for the call it just answered"""

@@ -1,10 +1,15 @@
+# Modified for evolve-harness: test independent artifact copies across islands.
 """
 Test suite for artifacts functionality
 """
 
 import asyncio
+import json
 import os
+from pathlib import Path
+import shutil
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -118,6 +123,66 @@ class TestDatabaseArtifacts(unittest.TestCase):
         retrieved = self.database.get_artifacts(self.program.id)
         self.assertEqual(retrieved["stderr"], small_content)
         self.assertEqual(retrieved["large_log"], large_content)
+
+    def test_program_copies_preserve_independent_artifacts(self):
+        """Migration and empty-island copies keep opaque inline/file artifacts."""
+        for mode in ("migration", "empty_island", "stale_island"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                config = DatabaseConfig(
+                    db_path=directory, num_islands=2, artifact_size_threshold=64
+                )
+                database = ProgramDatabase(config)
+                source = Program(
+                    id="source", code="def solve(x): return x", metrics={"combined_score": 0.7},
+                    metadata={"evaluation_context": {"seeds": [42]}},
+                )
+                database.add(source, target_island=0)
+                artifacts = {
+                    "evaluation_attempt": "attempt-17",
+                    "small_binary": b"\xff\x00",
+                    "feedback": "Validation error is concentrated near x=0. λ\n" * 10,
+                    "binary_output": b"\xff\x00" * 100,
+                }
+                database.store_artifacts(source.id, artifacts)
+                expected = database.get_artifacts(source.id)
+                original_json = source.artifacts_json
+                source_dir = Path(source.artifact_dir)
+                old = time.time() - (config.artifact_retention_days + 1) * 86400
+                os.utime(source_dir, (old, old))
+
+                if mode == "migration":
+                    database.migrate_programs()
+                    copied = database.get(next(iter(database.islands[1])))
+                    self.assertEqual(copied.metadata["evaluation_context"], source.metadata["evaluation_context"])
+                    # add() persistence must include artifacts, not wait for a checkpoint.
+                    persisted = json.loads((Path(directory) / "programs" / f"{copied.id}.json").read_text())
+                    self.assertEqual(persisted["artifacts_json"], original_json)
+                    self.assertEqual(persisted["artifact_dir"], copied.artifact_dir)
+                else:
+                    database.current_island = 1
+                    if mode == "stale_island":
+                        database.islands[1].add("missing-program")
+                    copied = database._sample_exploration_parent()
+
+                self.assertEqual((copied.code, copied.metrics, copied.parent_id),
+                                 (source.code, source.metrics, source.id))
+                self.assertEqual(copied.artifacts_json, original_json)
+                self.assertEqual(database.get_artifacts(copied.id), expected)
+                self.assertNotEqual(copied.artifact_dir, source.artifact_dir)
+                copied_dir = Path(copied.artifact_dir)
+                for key in ("feedback", "binary_output"):
+                    self.assertEqual((copied_dir / key).read_bytes(), (source_dir / key).read_bytes())
+                    self.assertFalse(os.path.samefile(copied_dir / key, source_dir / key))
+
+                # Refreshing/deleting source storage must not alter its evaluated copy.
+                database.store_artifacts(source.id, {"feedback": "replacement " * 20})
+                self.assertEqual(database.get_artifacts(copied.id), expected)
+                shutil.rmtree(source_dir)
+                source.artifact_dir = source.artifacts_json = None
+                database.save()
+                restored = ProgramDatabase(config)
+                self.assertEqual(restored.get_artifacts(copied.id), expected)
+                self.assertEqual(restored.get(copied.id).artifacts_json, original_json)
 
     def test_artifacts_disabled(self):
         """Test that artifacts are skipped when disabled"""

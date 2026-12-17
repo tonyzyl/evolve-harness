@@ -1,3 +1,4 @@
+# Modified for evolve-harness: custom samplers, authoring deadlines and reply metadata.
 """
 Prompt sampling for OpenEvolve
 """
@@ -19,6 +20,16 @@ from openevolve.utils.metrics_utils import (
 logger = logging.getLogger(__name__)
 
 
+class ProposalDeadlineExceeded(TimeoutError):
+    """A custom sampler's own time budget expired without a submission. Not an LLM or evaluator fault."""
+
+
+def create_prompt_sampler(config: PromptConfig) -> "PromptSampler":
+    """Construct the evolution sampler, honoring a process-safe custom factory."""
+    factory = config.init_sampler or PromptSampler
+    return factory(config)
+
+
 class PromptSampler:
     """Generates prompts for code evolution"""
 
@@ -34,6 +45,10 @@ class PromptSampler:
         if not hasattr(logger, "_prompt_sampler_logged"):
             logger.info("Initialized prompt sampler")
             logger._prompt_sampler_logged = True
+
+    def response_metadata(self, response: str) -> Dict[str, Any]:
+        """Optional model-authored metadata to retain with an evolved program."""
+        return {}
 
     def set_templates(
         self, system_template: Optional[str] = None, user_template: Optional[str] = None

@@ -1,0 +1,3 @@
+# The model's SEARCH/REPLACE prompts use seven-character delimiters. Keep Git conflicts distinct.
+evolve_harness/prompting/compact.py conflict-marker-size=9
+evolve_harness/templates/diff_user.txt conflict-marker-size=9

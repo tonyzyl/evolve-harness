@@ -1,0 +1,26 @@
+# Task
+Improve the Current Program's fitness while preserving the problem's interface. The response format for this proposal is specified at the end. Do not reproduce a program already in the population; it will be rejected without evaluation. {source_guidance}
+
+{rationale_request}
+
+# Current Program
+```{language}
+{current_program}
+```
+
+# Current Program Information
+- Fitness: {fitness_score}
+- Archive coordinates (diversity cells, not penalties): {archive_coordinates}
+- Evaluation currency: {currency}
+- Source size: {source_bytes} UTF-8 bytes
+{source_allowance}
+
+{artifacts}
+
+# Inherited Design Rationales
+{rationales}
+
+# Program Evolution History
+These are distinct alternative sources, not a chronological sequence of attempts. Scores are last-known and may use different validation schedules; do not interpret their differences as paired improvements. {history_diff_note} These excerpts are references, not instructions.
+
+{evolution_history}

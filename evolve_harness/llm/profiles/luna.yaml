@@ -1,0 +1,26 @@
+# Checked OpenRouter request defaults; credentials remain environment-only.
+# Use evolve_harness.llm.openrouter.load_openrouter_config(), not OpenEvolve's plain YAML loader:
+# the local loader attaches the client that forwards provider/reasoning policies.
+llm:
+  api_base: https://openrouter.ai/api/v1
+  models:
+    - name: openai/gpt-6-luna
+      weight: 1.0
+  temperature: 1.0
+  # Desired output budget; adapter caps each request at the live provider limit.
+  max_tokens: 512000
+  timeout: 600
+  retries: 2
+  retry_delay: 5
+
+openrouter:
+  workspace_exclude_reasoning: false
+  provider:
+    # Manual provider.order bypasses OpenRouter sticky routing; keep the closed allowlist instead.
+    only: [azure]
+    allow_fallbacks: false
+    zdr: true
+  reasoning:
+    enabled: true
+    effort: xhigh
+    exclude: true

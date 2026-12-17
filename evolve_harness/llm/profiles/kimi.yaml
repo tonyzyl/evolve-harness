@@ -1,0 +1,22 @@
+# Exact MXFP4 route; max is the model's highest advertised reasoning effort.
+llm:
+  api_base: https://openrouter.ai/api/v1
+  models:
+    - name: moonshotai/kimi-k3.1-pro
+      weight: 1.0
+  temperature: 1.0
+  max_tokens: 512000
+  timeout: 600
+  retries: 2
+  retry_delay: 5
+
+openrouter:
+  workspace_exclude_reasoning: false
+  provider:
+    only: [moonshotai/mxfp4]
+    allow_fallbacks: false
+    zdr: true
+  reasoning:
+    enabled: true
+    effort: max
+    exclude: true

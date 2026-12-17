@@ -1,3 +1,4 @@
+# Modified for evolve-harness: proposal outcomes, custom samplers and result callbacks.
 """
 Main controller for OpenEvolve
 """
@@ -18,8 +19,8 @@ from openevolve.evaluator import Evaluator
 from openevolve.evolution_trace import EvolutionTracer
 from openevolve.llm.ensemble import LLMEnsemble
 from openevolve.population import PopulationStrategy
-from openevolve.process_parallel import ProcessParallelController
-from openevolve.prompt.sampler import PromptSampler
+from openevolve.process_parallel import ParentPromptContext, ProcessParallelController, ResultFinalizer, ResultGate
+from openevolve.prompt.sampler import PromptSampler, create_prompt_sampler
 from openevolve.selection import IslandSelector
 from openevolve.utils.code_utils import extract_code_language
 from openevolve.utils.format_utils import format_improvement_safe, format_metrics_safe
@@ -35,6 +36,14 @@ logger = logging.getLogger(__name__)
 class EvolutionFailedError(RuntimeError):
     """Raised when every iteration of a run failed without producing a candidate
     program, e.g. because the LLM endpoint is unreachable (issue #288)"""
+
+
+class AllProposalsSpent(EvolutionFailedError):
+    """Every slot ended with either an explicit sampler deadline or a known unusable reply."""
+
+
+class AllCandidatesRejected(AllProposalsSpent):
+    """Every completed iteration returned a known, unusable model reply."""
 
 
 class OpenEvolve:
@@ -59,10 +68,16 @@ class OpenEvolve:
         output_dir: Optional[str] = None,
         island_selector: Optional[IslandSelector] = None,
         population_strategy: Optional[PopulationStrategy] = None,
+        result_gate: Optional[ResultGate] = None,
+        result_finalizer: Optional[ResultFinalizer] = None,
+        parent_prompt_context: Optional[ParentPromptContext] = None,
     ):
         # Load configuration (loaded in main_async)
         self.config = config
         self.island_selector = island_selector
+        self.result_gate = result_gate
+        self.result_finalizer = result_finalizer
+        self.parent_prompt_context = parent_prompt_context
         # A Config built in code never passes through Config.from_dict, so validate here too
         self.config.validate_evolution_mode()
         self.config.resolve_system_message()
@@ -122,7 +137,7 @@ class OpenEvolve:
         # Load initial program
         self.initial_program_path = initial_program_path
         self.initial_program_code = self._load_initial_program()
-        if len(self.initial_program_code) > self.config.max_code_length:
+        if self.config.max_code_length is not None and len(self.initial_program_code) > self.config.max_code_length:
             logger.warning(
                 f"Initial program length ({len(self.initial_program_code)} chars) exceeds "
                 f"config.max_code_length ({self.config.max_code_length}); "
@@ -159,7 +174,7 @@ class OpenEvolve:
                 )
             with open(seed_path, "r", encoding="utf-8") as f:
                 seed_code = f.read()
-            if len(seed_code) > self.config.max_code_length:
+            if self.config.max_code_length is not None and len(seed_code) > self.config.max_code_length:
                 logger.warning(
                     f"Island {island_idx} initial program length ({len(seed_code)} chars) "
                     f"exceeds config.max_code_length ({self.config.max_code_length}); "
@@ -175,7 +190,7 @@ class OpenEvolve:
         self.llm_ensemble = LLMEnsemble(self.config.llm.models)
         self.llm_evaluator_ensemble = LLMEnsemble(self.config.llm.evaluator_models)
 
-        self.prompt_sampler = PromptSampler(self.config.prompt)
+        self.prompt_sampler = create_prompt_sampler(self.config.prompt)
         self.evaluator_prompt_sampler = PromptSampler(self.config.prompt)
         self.evaluator_prompt_sampler.set_templates("evaluator_system_message")
 
@@ -488,6 +503,9 @@ class OpenEvolve:
                 island_selector=self.island_selector,
                 log_file=getattr(self, "_log_file", None),
                 run_id=self.run_id,
+                result_gate=self.result_gate,
+                result_finalizer=self.result_finalizer,
+                parent_prompt_context=self.parent_prompt_context,
             )
 
             # Set up signal handlers for graceful shutdown
@@ -528,8 +546,14 @@ class OpenEvolve:
             # A run where nothing was generated must not end looking like a run that
             # simply found nothing better than the seed (issue #288)
             if self.parallel_controller.produced_no_candidates:
-                raise EvolutionFailedError(
-                    f"Evolution failed: 0/{self.parallel_controller.completed_iterations} "
+                stats = self.parallel_controller
+                failure = EvolutionFailedError
+                if stats.rejected_iterations == stats.completed_iterations:
+                    failure = AllCandidatesRejected
+                elif stats.rejected_iterations + stats.authoring_timeouts == stats.completed_iterations:
+                    failure = AllProposalsSpent
+                raise failure(
+                    f"Evolution failed: 0/{stats.completed_iterations} "
                     f"iterations produced a candidate program. "
                     f"Last error: {self.parallel_controller.last_iteration_error}"
                 )

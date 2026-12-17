@@ -1,9 +1,14 @@
+# Modified for evolve-harness: distinguish unusable replies from provider failures.
 """
 Base LLM interface
 """
 
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional
+
+
+class ModelOutputError(ValueError):
+    """The provider answered, but its reply cannot be used as a candidate."""
 
 
 class LLMInterface(ABC):

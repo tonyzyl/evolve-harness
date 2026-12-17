@@ -1,0 +1,22 @@
+# Exact InferenceNet FP8 route; xhigh matches the Luna/Sol effort (max is the highest advertised).
+llm:
+  api_base: https://openrouter.ai/api/v1
+  models:
+    - name: deepseek/deepseek-v4.1-flash-1017
+      weight: 1.0
+  temperature: 1.0
+  max_tokens: 512000
+  timeout: 600
+  retries: 2
+  retry_delay: 5
+
+openrouter:
+  workspace_exclude_reasoning: false
+  provider:
+    only: [inference-net/fp8]
+    allow_fallbacks: false
+    zdr: true
+  reasoning:
+    enabled: true
+    effort: xhigh
+    exclude: true

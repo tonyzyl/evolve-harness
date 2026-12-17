@@ -1,3 +1,4 @@
+# Modified for evolve-harness: identify the missing diff delimiter for reply correction.
 """
 Utilities for code parsing, diffing, and manipulation
 """
@@ -242,7 +243,7 @@ def _extract_standard_diffs(diff_text: str) -> List[Tuple[str, str]]:
             blocks.append((texts[0], texts[1]))
             texts = []
     if expected:
-        raise ValueError("Unmatched SEARCH/REPLACE delimiter outside a diff block")
+        raise ValueError(f"Unmatched SEARCH/REPLACE delimiter: expected {markers[expected]} before end of reply")
     return blocks
 
 

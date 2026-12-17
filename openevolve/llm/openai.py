@@ -1,3 +1,4 @@
+# Modified for evolve-harness: support request-scoped clients and explicit tools.
 """
 OpenAI API interface for LLMs
 
@@ -51,6 +52,8 @@ class OpenAILLM(LLMInterface):
     def __init__(
         self,
         model_cfg: Optional[dict] = None,
+        *,
+        create_client: bool = True,
     ):
         self.model = model_cfg.name
         self.system_message = model_cfg.system_message
@@ -80,6 +83,7 @@ class OpenAILLM(LLMInterface):
         self.manual_mode = getattr(model_cfg, "manual_mode", False) is True
         self.manual_queue_dir: Optional[Path] = None
 
+        self.client = None
         if self.manual_mode:
             qdir = getattr(model_cfg, "_manual_queue_dir", None)
             if not qdir:
@@ -89,9 +93,8 @@ class OpenAILLM(LLMInterface):
                 )
             self.manual_queue_dir = Path(str(qdir)).expanduser().resolve()
             self.manual_queue_dir.mkdir(parents=True, exist_ok=True)
-            self.client = None
-        else:
-            # Set up API client (normal mode)
+        elif create_client:
+            # Subclasses with a request-scoped transport do not need this client.
             # OpenAI client requires max_retries to be int, not None
             max_retries = self.retries if self.retries is not None else 0
             self.client = openai.AsyncOpenAI(
@@ -177,6 +180,10 @@ class OpenAILLM(LLMInterface):
             reasoning_effort = kwargs.get("reasoning_effort", self.reasoning_effort)
             if reasoning_effort is not None:
                 params["reasoning_effort"] = reasoning_effort
+
+        # Explicit opt-in for adapters that consume native Chat Completions tool calls.
+        if "tools" in kwargs:
+            params["tools"] = kwargs["tools"]
 
         # Add seed parameter for reproducibility if configured
         # Skip seed parameter for Google AI Studio endpoint as it doesn't support it

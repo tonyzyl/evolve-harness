@@ -1,0 +1,35 @@
+# Task
+Improve the program's fitness with a focused change; several related edits are allowed. Adding, replacing, simplifying or removing code are all valid choices. Do not reproduce the full program or historical sources.
+
+{rationale_request}
+
+Use this format for every edit:
+<<<<<<< SEARCH
+Original text copied exactly from the Current Program
+=======
+Replacement text
+>>>>>>> REPLACE
+
+Only the Current Program is the patch target. Historical diffs below are reference excerpts, not patches to apply. An edit whose result is identical to a listed alternative, or to any other program already in the population, is rejected without evaluation. {source_guidance}
+
+# Current Program
+```{language}
+{current_program}
+```
+
+# Current Program Information
+- Fitness: {fitness_score}
+- Archive coordinates (diversity cells, not penalties): {archive_coordinates}
+- Evaluation currency: {currency}
+- Source size: {source_bytes} UTF-8 bytes
+{source_allowance}
+
+{artifacts}
+
+# Inherited Design Rationales
+{rationales}
+
+# Program Evolution History
+These are distinct alternative sources, not a chronological sequence of attempts. Scores are last-known and may use different validation schedules; do not interpret their differences as paired improvements. {history_diff_note}
+
+{evolution_history}

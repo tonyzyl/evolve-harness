@@ -1,3 +1,4 @@
+# Modified for evolve-harness: package the harness, templates, profiles and optional adapters.
 [build-system]
 requires = ["setuptools>=42", "wheel"]
 build-backend = "setuptools.build_meta"
@@ -5,7 +6,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "openevolve"
 dynamic = ["version"]
-description = "Open-source implementation of AlphaEvolve"
+description = "OpenEvolve with an experimental harness for evolutionary program search"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
@@ -21,6 +22,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+ml = ["torch", "safetensors"]
+rating = ["scipy"]
 alphaevolve-env = ["python-dotenv>=1.0,<2"]
 dev = [
     "pytest>=7.0.0",
@@ -61,10 +64,11 @@ markers = [
 addopts = "--strict-markers"
 
 [tool.setuptools.packages.find]
-include = ["openevolve*"]
+include = ["openevolve*", "evolve_harness*"]
 
 [tool.setuptools.package-data]
 openevolve = ["prompts/defaults/*.txt", "prompts/defaults/*.json"]
+evolve_harness = ["templates/*.txt", "llm/profiles/*.yaml", "llm/node/*.mjs", "llm/node/package.json", "llm/node/package-lock.json"]
 
 [tool.setuptools.dynamic]
 version = { attr = "openevolve._version.__version__" }

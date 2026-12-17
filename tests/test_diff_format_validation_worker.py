@@ -1,3 +1,4 @@
+# Modified for evolve-harness: test byte limits and reply correction in workers.
 """
 Tests that the iteration worker rejects malformed, unapplied or no-op LLM
 responses before evaluating a child program, and enforces EVOLVE-BLOCK regions
@@ -125,6 +126,16 @@ class TestWorkerDiffFormatValidation(_WorkerTestBase):
         result = self._run("I could not think of a change.")
         self.assert_rejected(result, "No valid diffs found in response")
 
+    def test_optional_source_budget_measures_utf8_after_the_patch(self):
+        child = 'x = 2  #' + 'λ' * 65_000 + '\ny = 1'
+        patch = VALID_BLOCK.replace('x = 2', child.splitlines()[0])
+        self.config.max_code_length = None
+        self.config.max_code_bytes = len(child.encode()) - 1
+        self.assert_rejected(self._run(patch), 'byte source limit')
+        self.config.max_code_bytes = None
+        self.assertIsNone(self._run(patch).error)
+        self.assertEqual(self.evaluated_code(), child)
+
     def test_valid_diff_is_applied_and_evaluated(self):
         result = self._run("Plan: bump x.\n" + VALID_BLOCK)
         self.assertIsNone(result.error)
@@ -142,6 +153,53 @@ class TestWorkerDiffFormatValidation(_WorkerTestBase):
         self.assertIsNone(result.error)
         self.assertEqual(result.child_program_dict["code"], "x = 2\n=======\ny = 1")
         self.evaluator.evaluate_program.assert_called_once()
+
+
+class TestWorkerReplyCorrection(_WorkerTestBase):
+    def attempt(self, replies, *, limit=1):
+        self.config.duplicate_regenerations = limit
+        self.config.repair_malformed_replies = True
+        ensemble = MagicMock(last_usage=USAGE)
+        turn = AsyncMock(side_effect=replies)
+        ensemble.conversation.return_value = turn
+        with patch.multiple(process_parallel_module, create=True, _worker_config=self.config,
+                            _worker_llm_ensemble=ensemble, _worker_prompt_sampler=self.sampler,
+                            _worker_evaluator=self.evaluator):
+            result = process_parallel_module._run_iteration_worker(3, self.snapshot, 'parent', [])
+        ensemble.conversation.assert_called_once_with()
+        self.sampler.build_prompt.assert_called_once()
+        requests = [c.kwargs['messages'] for c in turn.await_args_list]
+        return result, requests
+
+    def test_missing_closer_is_repaired_without_rebuilding_the_opening(self):
+        malformed = VALID_BLOCK.partition('>>>>>>> REPLACE')[0]
+        result, (opening, retry) = self.attempt([malformed, VALID_BLOCK])
+        self.assertEqual(retry[:-2], opening)
+        self.assertEqual(retry[-2], {'role': 'assistant', 'content': malformed})
+        self.assertIn('expected >>>>>>> REPLACE', retry[-1]['content'])
+        self.assertEqual(self.evaluated_code(), 'x = 2\ny = 1')
+        self.assertEqual(result.prior_reply_usage, (USAGE,))
+        self.assertEqual(result.child_program_dict['metadata']['reply_corrections'], 1)
+
+    def test_duplicate_and_parser_errors_share_one_budget(self):
+        existing = Program(id='other', code='x = 2\ny = 1', metrics={'combined_score': 0.1})
+        self.snapshot['programs']['other'] = existing.to_dict()
+        miss = VALID_BLOCK.replace('x = 1', 'missing source')
+        for first, second, reason in [(VALID_BLOCK, miss, 'None of the 1 SEARCH'),
+                                      (miss, VALID_BLOCK, 'already in the population')]:
+            with self.subTest(reason=reason):
+                self.sampler.reset_mock()
+                result, requests = self.attempt([first, second])
+                self.assertIn(reason, result.error)
+                self.assertEqual(len(requests), 2)
+                self.evaluator.evaluate_program.assert_not_called()
+
+    def test_rewrite_repair_does_not_require_a_fence(self):
+        self.config.diff_based_evolution = False
+        result, requests = self.attempt(['```python\n```', 'x = 9'])
+        self.assertIn('complete replacement', requests[-1][-1]['content'])
+        self.assertEqual(self.evaluated_code(), 'x = 9')
+        self.assertEqual(result.evolution_mode, 'full_rewrite')
 
 
 class TestWorkerLLMFailures(_WorkerTestBase):

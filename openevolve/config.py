@@ -1,3 +1,4 @@
+# Modified for evolve-harness: sampler, proposal, deadline and source limit settings.
 """
 Configuration handling for OpenEvolve
 """
@@ -74,7 +75,7 @@ class LLMModelConfig:
     system_message: Optional[str] = None
     temperature: float | None = None
     top_p: float | None = None
-    max_tokens: int = None
+    max_tokens: Optional[int] = None
 
     # Request parameters
     timeout: int = None
@@ -119,7 +120,7 @@ class LLMConfig(LLMModelConfig):
     system_message: Optional[str] = "system_message"
     temperature: float | None = 0.7
     top_p: float | None = None
-    max_tokens: int = 4096
+    max_tokens: Optional[int] = 4096  # Standalone default; an explicit None delegates to the provider.
 
     # Request parameters
     timeout: int = 60
@@ -330,6 +331,9 @@ class PromptConfig:
 
     num_previous_attempts: Optional[int] = None
     num_inspirations: Optional[int] = None
+    # Python-only evolution sampler factory; must be picklable for spawned workers.
+    # Evaluator prompts continue to use the standard sampler.
+    init_sampler: Optional[Callable] = None
 
     def __post_init__(self):
         for name in ("num_previous_attempts", "num_inspirations"):
@@ -460,6 +464,8 @@ class EvaluatorConfig:
     # Appended last so existing positional EvaluatorConfig(...) calls keep
     # their meaning.
     result_timeout: Optional[float] = None
+    # Multi-turn samplers may own their deadlines. An explicit result_timeout still wins.
+    derive_result_timeout: bool = True
 
     def __post_init__(self):
         if self.result_timeout is not None:
@@ -526,10 +532,18 @@ class Config:
     # With diff_based_evolution, the chance that an iteration asks for a full rewrite instead
     # of SEARCH/REPLACE diffs (issue #116). 0.0 keeps every iteration diff-based
     full_rewrite_probability: float = 0.0
-    max_code_length: int = 10000
+    max_code_length: Optional[int] = 10000
+    max_code_bytes: Optional[int] = None  # Independent UTF-8 byte limit; None disables either check.
     # Revert any LLM edits outside the EVOLVE-BLOCK-START/END regions
     enforce_evolve_blocks: bool = False
     diff_pattern: str = r"<<<<<<< SEARCH\n(.*?)=======\n(.*?)>>>>>>> REPLACE"
+    # Refuse, without evaluating it, a child whose code is identical to a program already
+    # in the population, after asking the model again this many times in the same
+    # conversation. None (the default) accepts such children.
+    duplicate_regenerations: Optional[int] = None
+    # Also spend this same allowance on parser-rejected text replies, pinning one model per conversation.
+    # Custom proposal samplers own their own repair protocols. No change for standalone runs by default.
+    repair_malformed_replies: bool = False
 
     # Early stopping settings
     early_stopping_patience: Optional[int] = None
@@ -538,6 +552,9 @@ class Config:
 
     # Parallel controller settings
     max_tasks_per_child: Optional[int] = None
+    # Re-raise iteration submission, worker-process, timeout and result-processing
+    # failures instead of logging them and continuing (the default).
+    raise_on_iteration_failure: bool = False
 
     @classmethod
     def from_yaml(cls, path: Union[str, Path]) -> "Config":

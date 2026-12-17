@@ -1,3 +1,4 @@
+# Modified for evolve-harness: custom proposals, reply correction and ordered evaluation results.
 """
 Process-based parallel controller for true parallelism
 """
@@ -16,11 +17,13 @@ from dataclasses import asdict, dataclass, fields
 from numbers import Integral
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
 from openevolve.config import Config, validate_result_timeout
 from openevolve.database import Program, ProgramDatabase
+from openevolve.llm.base import ModelOutputError
 from openevolve.llm.ensemble import add_usage, take_usage
+from openevolve.prompt.sampler import ProposalDeadlineExceeded
 from openevolve.selection import IslandSelectionContext, IslandSelector, IslandState
 from openevolve.utils.format_utils import format_metrics_safe
 from openevolve.utils.metrics_utils import (
@@ -29,8 +32,22 @@ from openevolve.utils.metrics_utils import (
     safe_numeric_average,
 )
 
+# Awaited with a completed iteration before its result touches the database.
+ResultGate = Callable[[int], Awaitable[None]]
+# Coordinator-only completion hook, after ordering and before population admission.
+ResultFinalizer = Callable[[int, Program, Dict[str, Any]], None]
+# Coordinator-only, at scheduling: optional extra context for this sampled parent only.
+ParentPromptContext = Callable[[int, str, str], Optional[str | Dict[str, str]]]
+
 logger = logging.getLogger(__name__)
 
+# Next user turn after a reply whose child reproduces an existing program
+# (Config.duplicate_regenerations).
+_DUPLICATE_FEEDBACK = (
+    "That reply was rejected without evaluation: the program it produces is identical to one "
+    "already in the population, so it contributes nothing new. Reply again in the same format "
+    "with a different change to the same current program."
+)
 _worker_event_loop = None
 
 
@@ -83,12 +100,25 @@ class SerializableResult:
     error: Optional[str] = None
     target_island: Optional[int] = None  # Island where child should be placed
     token_usage: Optional[Dict[str, Any]] = None
+    parent_program_dict: Optional[Dict[str, Any]] = None  # Frozen scheduling-time parent for tracing
     # "diff" or "full_rewrite": the mode this iteration prompted and parsed with
     evolution_mode: Optional[str] = None
-    # True when the candidate was rejected by the pre-evaluation novelty check.
-    # Counted as an expected rejection (like database.add returning None), not as
-    # an evaluation failure, so it must not flip produced_no_candidates.
+    # A failed novelty pre-check is an expected rejection, not an evaluation failure.
     rejected_pre_eval: bool = False
+    candidate_rejected: bool = False  # false for provider, worker and unknown errors
+    # Report earlier rejected generations separately; token_usage still describes the final reply.
+    prior_reply_usage: Tuple[Optional[Dict[str, Any]], ...] = ()
+    authoring_timed_out: bool = False  # A spent slot, independent of candidate_rejected.
+
+
+@dataclass
+class _FollowUp:
+    """Worker-local only; never dispatch another iteration or evaluate the rejected text."""
+    prompt: Dict[str, str]
+    reply: str
+    feedback: str
+    generate: Callable
+    usage: Optional[Dict[str, Any]]
 
 
 EVOLUTION_MODE_DIFF = "diff"
@@ -163,6 +193,12 @@ def estimate_result_timeout(
     return queue_allowance + iteration_budget + RESULT_TIMEOUT_BUFFER_S
 
 
+def _sampler_mode(sampler) -> Optional[str]:
+    """A sampler must explicitly opt in with a named protocol, not just resolve an attribute."""
+    mode = getattr(sampler, "proposal_mode", None)
+    return mode if isinstance(mode, str) and mode else None
+
+
 def _choose_evolution_mode(config: Config, iteration: int) -> str:
     """Pick diff or full rewrite for one iteration.
 
@@ -184,6 +220,8 @@ def _choose_evolution_mode(config: Config, iteration: int) -> str:
 
 def _prompt_template_key(evolution_mode: Optional[str]) -> str:
     """The user template an iteration in `evolution_mode` was prompted with"""
+    if evolution_mode and evolution_mode not in (EVOLUTION_MODE_DIFF, EVOLUTION_MODE_FULL_REWRITE):
+        return evolution_mode
     return "full_rewrite_user" if evolution_mode == EVOLUTION_MODE_FULL_REWRITE else "diff_user"
 
 
@@ -335,9 +373,9 @@ def _lazy_init_worker_components():
         _worker_llm_ensemble = LLMEnsemble(_worker_config.llm.models)
 
     if _worker_prompt_sampler is None:
-        from openevolve.prompt.sampler import PromptSampler
+        from openevolve.prompt.sampler import create_prompt_sampler
 
-        _worker_prompt_sampler = PromptSampler(_worker_config.prompt)
+        _worker_prompt_sampler = create_prompt_sampler(_worker_config.prompt)
 
     if _worker_evaluator is None:
         from openevolve.evaluator import Evaluator
@@ -436,17 +474,35 @@ def _precheck_novelty(
 
 
 def _run_iteration_worker(
-    iteration: int, db_snapshot: Dict[str, Any], parent_id: str, inspiration_ids: List[str]
+    iteration: int,
+    db_snapshot: Dict[str, Any],
+    parent_id: str,
+    inspiration_ids: List[str],
 ) -> SerializableResult:
-    """Run a single iteration in a worker process"""
+    """Choose one mode for the slot; carry only the original prompt and rejected turns into a correction."""
     try:
         evolution_mode = _choose_evolution_mode(_worker_config, iteration)
     except Exception as e:
         logger.exception(f"Error choosing evolution mode in worker iteration {iteration}")
         return SerializableResult(error=str(e), iteration=iteration)
-    result = _run_iteration(iteration, db_snapshot, parent_id, inspiration_ids, evolution_mode)
+    history, usages = [], []
+    prompt = generate = None
+    started = time.time()
+    while True:
+        result = _run_iteration(iteration, db_snapshot, parent_id, inspiration_ids, evolution_mode,
+                                prompt, history, generate)
+        if not isinstance(result, _FollowUp):
+            break
+        prompt, generate = result.prompt, result.generate
+        history.extend([{"role": "assistant", "content": result.reply}, {"role": "user", "content": result.feedback}])
+        usages.append(result.usage)
+    if usages:
+        result.iteration_time = time.time() - started
+        result.prior_reply_usage = tuple(usages)
+        if result.child_program_dict is not None and _worker_config.repair_malformed_replies:
+            result.child_program_dict['metadata']['reply_corrections'] = len(usages)
     # Recorded on failures too, so parse/compile failure rates can be compared per mode
-    result.evolution_mode = evolution_mode
+    result.evolution_mode = _sampler_mode(_worker_prompt_sampler) or evolution_mode
     return result
 
 
@@ -456,13 +512,17 @@ def _run_iteration(
     parent_id: str,
     inspiration_ids: List[str],
     evolution_mode: str,
-) -> SerializableResult:
+    prompt: Optional[Dict[str, str]] = None,
+    rejected_turns: Sequence[Dict[str, str]] = (),
+    generate: Optional[Callable] = None,
+) -> SerializableResult | _FollowUp:
     """Run one iteration, prompting and parsing as `evolution_mode` says"""
     diff_based = evolution_mode == EVOLUTION_MODE_DIFF
     try:
         # Lazy initialization
         _lazy_init_worker_components()
-        _worker_llm_ensemble.reseed(iteration)
+        if not rejected_turns:
+            _worker_llm_ensemble.reseed(iteration)
 
         # Reconstruct programs from snapshot
         programs = {pid: Program(**prog_dict) for pid, prog_dict in db_snapshot["programs"].items()}
@@ -501,9 +561,12 @@ def _run_iteration(
 
         # Use config values for limits instead of hardcoding
         # Programs for LLM display (includes both top and diverse for inspiration)
-        programs_for_prompt = island_programs[
-            : _worker_config.prompt.num_top_programs + _worker_config.prompt.num_diverse_programs
-        ]
+        if getattr(_worker_prompt_sampler, "include_all_island_programs", False) is True:
+            programs_for_prompt = island_programs
+        else:
+            programs_for_prompt = island_programs[
+                : _worker_config.prompt.num_top_programs + _worker_config.prompt.num_diverse_programs
+            ]
         previous_count = _worker_config.prompt.num_previous_attempts
         if previous_count is None:
             previous_count = _worker_config.prompt.num_top_programs
@@ -519,7 +582,7 @@ def _run_iteration(
             parent_changes_desc = None
             child_changes_desc = None
 
-        prompt = _worker_prompt_sampler.build_prompt(
+        prompt = prompt or _worker_prompt_sampler.build_prompt(
             current_program=parent.code,
             parent_program=parent.code,
             program_metrics=parent.metrics,
@@ -533,19 +596,24 @@ def _run_iteration(
             program_artifacts=parent_artifacts,
             feature_dimensions=db_snapshot.get("feature_dimensions", []),
             current_changes_description=parent_changes_desc,
+            current_program_metadata=parent.metadata,
             island_id=db_snapshot.get("sampling_island"),
+            **({"parent_prompt_context": db_snapshot["parent_prompt_context"]}
+               if "parent_prompt_context" in db_snapshot else {}),
         )
 
         iteration_start = time.time()
         llm_response = None
         token_usage = None
 
-        def _reject(error: str) -> SerializableResult:
+        def _reject(error: str, *, candidate_rejected: bool = True, authoring_timed_out: bool = False) -> SerializableResult:
             """A failed iteration that still carries what the LLM was asked and answered"""
             if token_usage and token_usage.get("finish_reason") == "length":
                 error += " (response was cut off at llm.max_tokens)"
             return SerializableResult(
                 error=error,
+                candidate_rejected=candidate_rejected,
+                authoring_timed_out=authoring_timed_out,
                 iteration=iteration,
                 token_usage=token_usage,
                 prompt=prompt,
@@ -554,25 +622,59 @@ def _run_iteration(
                 target_island=db_snapshot.get("sampling_island"),
             )
 
-        # Generate code modification (sync wrapper for async)
+        # Optional sampler-owned generation protocol. It returns the complete candidate,
+        # leaving evaluation, duplicate checks, admission and checkpointing to the controller.
+        custom_mode = _sampler_mode(_worker_prompt_sampler)
+        proposer = _worker_prompt_sampler.propose if custom_mode is not None else None
+        budget = _worker_config.duplicate_regenerations
+        repair = _worker_config.repair_malformed_replies and proposer is None
+
+        def _retry_or_reject(error: str, *, duplicate=False):
+            if (proposer is not None or not (duplicate or repair) or len(rejected_turns) // 2 >= (budget or 0)
+                    or not isinstance(llm_response, str) or (repair and (token_usage or {}).get("finish_reason") == "length")):
+                return _reject(error)
+            instruction = ("Return the complete corrected patch against the same parent."
+                           if diff_based else "Return the complete replacement against the same parent.")
+            feedback = (_DUPLICATE_FEEDBACK if duplicate else
+                        f"Reply rejected without evaluation: {error}. No changes were committed. {instruction}")
+            logger.info("Iteration %s: requesting correction %s/%s: %s", iteration, len(rejected_turns) // 2 + 1, budget, error)
+            return _FollowUp(prompt, llm_response, feedback, generate, token_usage)
+
         try:
-            llm_response = _run_worker_async(
-                _worker_llm_ensemble.generate_with_context(
-                    system_message=prompt["system"],
-                    messages=[{"role": "user", "content": prompt["user"]}],
+            if proposer is not None:
+                evolution_mode = custom_mode
+                try:
+                    llm_response = _run_worker_async(proposer(_worker_llm_ensemble.conversation(), prompt, parent.code,
+                                                              {p.code for p in programs.values()}))
+                except ProposalDeadlineExceeded as e:
+                    token_usage = take_usage(_worker_llm_ensemble)
+                    return _reject(str(e), candidate_rejected=False, authoring_timed_out=True)
+                token_usage = take_usage(_worker_llm_ensemble)
+            else:
+                if generate is None:
+                    generate = (_worker_llm_ensemble.conversation() if repair and budget
+                                else _worker_llm_ensemble.generate_with_context)
+                llm_response = _run_worker_async(
+                    generate(
+                        system_message=prompt["system"],
+                        messages=[{"role": "user", "content": prompt["user"]}, *rejected_turns],
+                    )
                 )
-            )
-            token_usage = getattr(_worker_llm_ensemble, "last_usage", None)
+                token_usage = getattr(_worker_llm_ensemble, "last_usage", None)
         except Exception as e:
+            if proposer is not None:
+                token_usage = take_usage(_worker_llm_ensemble)
             logger.error(f"LLM generation failed: {e}")
-            return _reject(error=f"LLM generation failed: {str(e)}")
+            return _reject(error=f"LLM generation failed: {e}", candidate_rejected=isinstance(e, ModelOutputError))
 
         # Check for None response
         if llm_response is None:
             return _reject(error="LLM returned None response")
 
         # Parse response based on evolution mode
-        if diff_based:
+        if proposer is not None:
+            child_code, changes_summary = llm_response, evolution_mode
+        elif diff_based:
             from openevolve.utils.code_utils import (
                 apply_diff_blocks,
                 extract_diffs,
@@ -583,9 +685,9 @@ def _run_iteration(
             try:
                 diff_blocks = extract_diffs(llm_response, _worker_config.diff_pattern)
             except ValueError as exc:
-                return _reject(error=str(exc))
+                return _retry_or_reject(str(exc))
             if not diff_blocks:
-                return _reject(error="No valid diffs found in response")
+                return _retry_or_reject("No valid diffs found in response")
 
             if _worker_config.prompt.programs_as_changes_description:
                 try:
@@ -594,8 +696,8 @@ def _run_iteration(
                         code_text=parent.code,
                         changes_description_text=parent_changes_desc,
                     )
-                except Exception as e:
-                    return _reject(error=str(e))
+                except ValueError as e:
+                    return _retry_or_reject(str(e))
 
                 child_code, _ = apply_diff_blocks(parent.code, code_blocks)
                 child_changes_desc, desc_applied = apply_diff_blocks(
@@ -608,9 +710,7 @@ def _run_iteration(
                     or not child_changes_desc.strip()
                     or child_changes_desc.strip() == parent_changes_desc.strip()
                 ):
-                    return _reject(
-                        error="changes_description was not updated or empty, program is discarded"
-                    )
+                    return _retry_or_reject("changes_description was not updated or empty, program is discarded")
 
                 changes_summary = format_diff_summary(
                     code_blocks,
@@ -621,19 +721,14 @@ def _run_iteration(
                 # All diffs applied only to code
                 child_code, applied = apply_diff_blocks(parent.code, diff_blocks)
                 if applied == 0:
-                    return _reject(
-                        error=(
-                            f"None of the {len(diff_blocks)} SEARCH block(s) matched the "
-                            "parent program"
-                        ),
-                    )
+                    return _retry_or_reject(f"None of the {len(diff_blocks)} SEARCH block(s) matched the parent program")
                 if applied < len(diff_blocks):
                     logger.warning(
                         f"Iteration {iteration}: only {applied} of {len(diff_blocks)} "
                         "SEARCH block(s) matched the parent program"
                     )
                 if child_code == parent.code:
-                    return _reject(error="Diff did not change the parent program")
+                    return _retry_or_reject("Diff did not change the parent program")
                 changes_summary = format_diff_summary(
                     diff_blocks,
                     max_line_len=_worker_config.prompt.diff_summary_max_line_len,
@@ -644,10 +739,10 @@ def _run_iteration(
 
             new_code = parse_full_rewrite(llm_response, _worker_config.language)
             if not new_code:
-                return _reject(error=f"No valid code found in response")
+                return _retry_or_reject("No valid code found in response")
 
             if new_code == parent.code:
-                return _reject(error="Rewrite is identical to the parent program")
+                return _retry_or_reject("Rewrite is identical to the parent program")
 
             child_code = new_code
             changes_summary = "Full rewrite"
@@ -669,10 +764,16 @@ def _run_iteration(
                     return _reject(error="All edits were outside the EVOLVE-BLOCK regions")
 
         # Check code length
-        if len(child_code) > _worker_config.max_code_length:
+        if _worker_config.max_code_bytes is not None and len(child_code.encode("utf-8")) > _worker_config.max_code_bytes:
+            return _reject(error=f"Generated code exceeds {_worker_config.max_code_bytes}-byte source limit")
+        if _worker_config.max_code_length is not None and len(child_code) > _worker_config.max_code_length:
             return _reject(
                 error=f"Generated code exceeds maximum length ({len(child_code)} > {_worker_config.max_code_length})"
             )
+
+        # Optionally refuse a child that reproduces an existing program, asking again first
+        if budget is not None and any(p.code == child_code for p in programs.values()):
+            return _retry_or_reject("Generated code reproduces a program already in the population", duplicate=True)
 
         # Evaluate the child program
         import uuid
@@ -704,7 +805,9 @@ def _run_iteration(
         artifacts = _worker_evaluator.get_pending_artifacts(child_id)
 
         # Create child program
+        response_metadata = getattr(_worker_prompt_sampler, "response_metadata", None)
         child_metadata = {
+            **(response_metadata(llm_response) if response_metadata else {}),
             "changes": changes_summary,
             "parent_metrics": parent.metrics,
             "island": parent_island,
@@ -737,6 +840,7 @@ def _run_iteration(
         return SerializableResult(
             child_program_dict=child_program.to_dict(),
             parent_id=parent.id,
+            parent_program_dict=db_snapshot["programs"][parent.id] if db_snapshot.get("capture_parent_for_trace") else None,
             iteration_time=iteration_time,
             prompt=prompt,
             llm_response=llm_response,
@@ -859,6 +963,9 @@ class ProcessParallelController:
         island_selector: Optional[IslandSelector] = None,
         log_file: Optional[str] = None,
         run_id: Optional[str] = None,
+        result_gate: Optional[ResultGate] = None,
+        result_finalizer: Optional[ResultFinalizer] = None,
+        parent_prompt_context: Optional[ParentPromptContext] = None,
     ):
         self.config = config
         self.evaluation_file = evaluation_file
@@ -868,6 +975,9 @@ class ProcessParallelController:
         self.island_selector = island_selector
         self.log_file = log_file
         self.run_id = run_id
+        self.result_gate = result_gate
+        self.result_finalizer = result_finalizer
+        self.parent_prompt_context = parent_prompt_context
 
         self.executor: Optional[ProcessPoolExecutor] = None
         self.shutdown_event = mp.Event()
@@ -876,6 +986,8 @@ class ProcessParallelController:
         # Per-run outcome counters, reset by run_evolution (issue #288)
         self.completed_iterations = 0
         self.successful_iterations = 0
+        self.rejected_iterations = 0
+        self.authoring_timeouts = 0
         self.length_rejected_iterations = 0
         self.pre_eval_rejected_iterations = 0
         self.last_iteration_error: Optional[str] = None
@@ -985,6 +1097,7 @@ class ProcessParallelController:
             "programs": {pid: prog.to_dict() for pid, prog in self.database.programs.items()},
             "islands": [list(island) for island in self.database.islands],
             "current_island": self.database.current_island,
+            "capture_parent_for_trace": self.evolution_tracer is not None,
             "feature_dimensions": self.database.config.feature_dimensions,
             "artifacts": {},  # Will be populated selectively
         }
@@ -1087,7 +1200,7 @@ class ProcessParallelController:
             # and a non-finite deadline would restore the original hang.
             result_timeout_seconds = validate_result_timeout(self.config.evaluator.result_timeout)
             result_timeout_source = "evaluator.result_timeout override"
-        else:
+        elif self.config.evaluator.derive_result_timeout:
             result_timeout_seconds = estimate_result_timeout(
                 self.config, self.num_workers, self.num_islands, max_iterations
             )
@@ -1097,17 +1210,23 @@ class ProcessParallelController:
                     "and the llm timeout/retry settings"
                 )
             result_timeout_source = "derived watchdog estimate"
-        logger.info(
-            f"Result deadline: {result_timeout_seconds:g}s per iteration "
-            f"({result_timeout_source})"
-        )
+        else:
+            result_timeout_seconds = None
+        if result_timeout_seconds is None:
+            logger.info("No aggregate result deadline; sampler manages authoring limits")
+        else:
+            logger.info(
+                f"Result deadline: {result_timeout_seconds:g}s per iteration "
+                f"({result_timeout_source})"
+            )
 
         def _register(future: Optional[Future], iteration: int, island_id: int) -> None:
             if future is None:
                 return
             pending_futures[iteration] = future
             island_pending[island_id].append(iteration)
-            future_deadlines[iteration] = time.monotonic() + result_timeout_seconds
+            if result_timeout_seconds is not None:
+                future_deadlines[iteration] = time.monotonic() + result_timeout_seconds
 
         # Submit initial batch - distribute across islands
         current_iteration = start_iteration
@@ -1134,6 +1253,8 @@ class ProcessParallelController:
         # Iterations whose worker produced a candidate program. A run where this
         # stays at zero (e.g. the LLM endpoint is down) made no progress at all.
         successful_iterations = 0
+        self.rejected_iterations = 0
+        self.authoring_timeouts = 0
         length_rejected_iterations = 0
         pre_eval_rejected_iterations = 0
         self.length_rejected_iterations = 0
@@ -1179,7 +1300,7 @@ class ProcessParallelController:
                 if pending_future.done():
                     completed_iteration = iteration
                     break
-                if now >= future_deadlines[iteration]:
+                if iteration in future_deadlines and now >= future_deadlines[iteration]:
                     completed_iteration = iteration
                     result_timed_out = True
                     break
@@ -1187,6 +1308,9 @@ class ProcessParallelController:
             if completed_iteration is None:
                 await asyncio.sleep(0.01)
                 continue
+            if self.result_gate is not None:
+                # Lets a caller apply results of concurrent controllers in a fixed order.
+                await self.result_gate(completed_iteration)
 
             # Process completed (or expired) result
             future = pending_futures.pop(completed_iteration)
@@ -1206,18 +1330,23 @@ class ProcessParallelController:
                 result = future.result(timeout=timeout_seconds)
 
                 token_str = ""
-                if isinstance(result.token_usage, dict):
-                    pt = result.token_usage.get("prompt_tokens", 0)
-                    ct = result.token_usage.get("completion_tokens", 0)
-                    tt = result.token_usage.get("total_tokens", 0)
+                prior_usage = getattr(result, "prior_reply_usage", ())
+                reported = [u for u in (*prior_usage, result.token_usage) if isinstance(u, dict)]
+                if reported:
+                    pt, ct, tt = (sum(u.get(key) or 0 for u in reported)
+                                  for key in ("prompt_tokens", "completion_tokens", "total_tokens"))
                     total_prompt_tokens += pt
                     total_completion_tokens += ct
                     total_tokens += tt
-                    total_llm_calls += result.token_usage.get("calls", 1)
+                    total_llm_calls += sum(u.get("calls", 1) for u in reported)
                     token_str = f" | tokens: {tt} (prompt: {pt}, completion: {ct})"
 
                 pre_rejected = getattr(result, "rejected_pre_eval", False)
                 if result.error and not pre_rejected:
+                    if getattr(result, "authoring_timed_out", False):
+                        self.authoring_timeouts += 1
+                    elif getattr(result, "candidate_rejected", False):
+                        self.rejected_iterations += 1
                     self.last_iteration_error = result.error
                     if result.error.startswith("Generated code exceeds maximum length"):
                         length_rejected_iterations += 1
@@ -1251,6 +1380,8 @@ class ProcessParallelController:
 
                     # Reconstruct program from dict
                     child_program = Program(**result.child_program_dict)
+                    if self.result_finalizer is not None:
+                        self.result_finalizer(completed_iteration, child_program, result.artifacts or {})
 
                     # Add to database with explicit target_island to ensure proper island placement
                     # This fixes issue #391: children should go to the target island, not inherit
@@ -1276,9 +1407,12 @@ class ProcessParallelController:
 
                     # Log evolution trace
                     if self.evolution_tracer:
-                        # Retrieve parent program for trace logging
+                        # Admission can evict the parent. Trace the snapshot actually used
+                        # for generation, not a later population lookup or refreshed score.
                         parent_program = (
-                            self.database.get(result.parent_id) if result.parent_id else None
+                            Program.from_dict(result.parent_program_dict)
+                            if getattr(result, "parent_program_dict", None) is not None
+                            else self.database.get(result.parent_id) if result.parent_id else None
                         )
                         if parent_program is None and result.parent_id:
                             # The parent can leave the archive (replaced in its MAP-Elites
@@ -1500,7 +1634,7 @@ class ProcessParallelController:
                         f"Error processing result from iteration {completed_iteration}: {e}"
                     )
             except FutureTimeoutError as e:
-                if getattr(e, "_openevolve_strategy_error", False):
+                if timeout_seconds is None or getattr(e, "_openevolve_strategy_error", False) or self.config.raise_on_iteration_failure:
                     raise
                 self.last_iteration_error = f"Iteration timed out after {timeout_seconds:g}s"
                 logger.error(
@@ -1518,7 +1652,7 @@ class ProcessParallelController:
                         iteration=completed_iteration, error=self.last_iteration_error
                     )
             except Exception as e:
-                if getattr(e, "_openevolve_strategy_error", False):
+                if getattr(e, "_openevolve_strategy_error", False) or self.config.raise_on_iteration_failure:
                     raise
                 self.last_iteration_error = str(e)
                 logger.error(f"Error processing result from iteration {completed_iteration}: {e}")
@@ -1636,6 +1770,10 @@ class ProcessParallelController:
             # Create database snapshot
             db_snapshot = self._create_database_snapshot()
             db_snapshot["sampling_island"] = target_island  # Mark which island this is for
+            if self.parent_prompt_context is not None:
+                context = self.parent_prompt_context(iteration, parent.id, parent.code)
+                if context:
+                    db_snapshot["parent_prompt_context"] = context
 
             # Submit to process pool
             future = self.executor.submit(
@@ -1652,4 +1790,6 @@ class ProcessParallelController:
             if getattr(e, "_openevolve_strategy_error", False):
                 raise
             logger.error(f"Error submitting iteration {iteration}: {e}")
+            if self.config.raise_on_iteration_failure:
+                raise
             return None
